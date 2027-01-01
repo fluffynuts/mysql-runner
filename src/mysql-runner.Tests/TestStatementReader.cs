@@ -142,38 +142,102 @@ END
     }
 
     [Test]
-    [Explicit("this may not be possible - see the integration test below")]
-    public void ShouldIncorporateDelimiterStatementsInPairs()
+    public void ShouldKeepStatementWithCustomDelimiterInOnePiece()
     {
         // Arrange
-        var someTrigger = @"
-DELIMITER ;;
-AFTER UPDATE ON some_table
-FOR EACH ROW
-BEGIN
-    IF NEW.`flag` <> OLD.`flag`
-    THEN
+        var trigger = @"create trigger log_flag after update on some_table
+for each row
+begin
+    if NEW.`flag` <> OLD.`flag`
+    then
         insert into `logs` (`message`) values ('flag changed');
-    END IF
-END;;
+    end if;
+end";
+        using var file = new AutoTempFile($@"
+select * from foo;
+DELIMITER ;;
+{trigger};;
 DELIMITER ;
-";
-        using var file = new AutoTempFile(someTrigger);
+select * from bar;
+");
         using var sut = Create(file.Path);
 
         // Act
         var result = sut.ReadAllStatements();
+
         // Assert
         Expect(result)
-            .To.Contain.Only(1).Item(() => string.Join("\n---\n", result));
-        var sanitizedResult = string.Join(" ", result)
-            .RegexReplace("\\s+", " ")
-            .Trim();
-        var sanitizedTrigger = someTrigger.RegexReplace(
-            "\\s+", " "
-        ).Trim();
-        Expect(sanitizedResult)
-            .To.Equal(sanitizedTrigger);
+            .To.Equal(new[]
+            {
+                "select * from foo;",
+                trigger,
+                "select * from bar;"
+            });
+    }
+
+    [Test]
+    public void ShouldSplitStatementsOnCustomDelimiter()
+    {
+        // Arrange
+        var procedureA = @"create procedure a()
+begin
+    select 1;
+    select 2;
+end";
+        var procedureB = @"create procedure b()
+begin
+    select 3;
+end";
+        using var file = new AutoTempFile($@"
+delimiter $$
+{procedureA} $$
+{procedureB}
+$$
+delimiter ;
+call a();
+");
+        using var sut = Create(file.Path);
+
+        // Act
+        var result = sut.ReadAllStatements();
+
+        // Assert
+        Expect(result)
+            .To.Equal(new[]
+            {
+                procedureA,
+                procedureB,
+                "call a();"
+            });
+    }
+
+    [Test]
+    public void ShouldReadTriggerFromMySqlDump()
+    {
+        // Arrange
+        var trigger = @"/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `log_flag` AFTER UPDATE ON `some_table` FOR EACH ROW BEGIN
+    insert into `logs` (`message`) values ('flag changed');
+END */";
+        using var file = new AutoTempFile($@"
+/*!50003 SET sql_mode = '' */ ;
+DELIMITER ;;
+{trigger};;
+DELIMITER ;
+/*!50003 SET sql_mode = @saved_sql_mode */ ;
+");
+        using var sut = Create(file.Path, new[] { "--include-mysql-comments" });
+
+        // Act
+        var result = sut.ReadAllStatements();
+
+        // Assert
+        Expect(result)
+            .To.Equal(new[]
+            {
+                "/*!50003 SET sql_mode = '' */ ;",
+                trigger,
+                "/*!50003 SET sql_mode = @saved_sql_mode */ ;"
+            });
     }
 
     [Test]

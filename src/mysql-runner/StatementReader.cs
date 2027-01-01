@@ -19,7 +19,10 @@ namespace mysql_runner
             _opts = opts;
         }
 
-        private static readonly Regex DelimiterMatcher = new Regex("^\\s*DELIMITER\\s*([^\\s]*)");
+        private static readonly Regex DelimiterMatcher = new Regex(
+            "^\\s*DELIMITER\\s+(\\S+)",
+            RegexOptions.IgnoreCase
+        );
         private const string DEFAULT_DELIMITER = ";";
         private string _currentDelimiter = DEFAULT_DELIMITER;
         private int _currentBlockLevel = 0;
@@ -38,6 +41,12 @@ namespace mysql_runner
                     var line = _reader.ReadLine();
                     LastReadBytes += line?.Length ?? 0;
                     line = StripComments(line);
+                    if (_parts.Count == 0 && TryChangeDelimiter(line))
+                    {
+                        // DELIMITER is for the mysql client only, the server doesn't understand it
+                        continue;
+                    }
+
                     switch (line)
                     {
                         case null:
@@ -50,7 +59,9 @@ namespace mysql_runner
                     }
                 } while (!IsTerminated(_parts));
 
-                return string.Join(Environment.NewLine, _parts);
+                return StripCustomDelimiter(
+                    string.Join(Environment.NewLine, _parts)
+                );
             }
 
             string Finalise()
@@ -59,6 +70,36 @@ namespace mysql_runner
                     ? string.Join(Environment.NewLine, _parts)
                     : null;
             }
+        }
+
+        private bool TryChangeDelimiter(string line)
+        {
+            if (line is null)
+            {
+                return false;
+            }
+
+            var match = DelimiterMatcher.Match(line);
+            if (!match.Success)
+            {
+                return false;
+            }
+
+            _currentDelimiter = match.Groups[1].Value;
+            return true;
+        }
+
+        private string StripCustomDelimiter(string statement)
+        {
+            if (_currentDelimiter == DEFAULT_DELIMITER)
+            {
+                return statement;
+            }
+
+            var trimmed = statement.TrimEnd();
+            return trimmed.EndsWith(_currentDelimiter, StringComparison.Ordinal)
+                ? trimmed.Substring(0, trimmed.Length - _currentDelimiter.Length).TrimEnd()
+                : statement;
         }
 
         private string StripComments(string line)
@@ -133,6 +174,12 @@ namespace mysql_runner
                 return false;
             }
 
+            if (_currentDelimiter != DEFAULT_DELIMITER)
+            {
+                // only the custom delimiter ends a statement, whatever is in the block
+                return last.EndsWith(_currentDelimiter, StringComparison.Ordinal);
+            }
+
             // Prevent double counting in case nothing was added to the parts
             if (_lastBlockStartIndex == parts.Count)
             {
@@ -172,24 +219,6 @@ namespace mysql_runner
 
             if (last.Length < _currentDelimiter.Length)
             {
-                return false;
-            }
-
-            var delimiterMatches = DelimiterMatcher.Match(last);
-            var delimiter = delimiterMatches.Groups
-                .OfType<Group>()
-                .Skip(1)
-                .FirstOrDefault()
-                ?.Value;
-
-            if (delimiter is not null)
-            {
-                _currentDelimiter = delimiter;
-            }
-
-            if (_currentDelimiter != DEFAULT_DELIMITER)
-            {
-                // in a magically-delimited block
                 return false;
             }
 
